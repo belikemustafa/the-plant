@@ -18,6 +18,7 @@ import type { ClientMessage, InternalRoom, ServerMessage } from './types';
 
 interface SocketAttachment {
   playerId: string;
+  roomCode: string;
 }
 
 const ROOM_STORAGE_KEY = 'room_v1';
@@ -29,25 +30,20 @@ export class PlantRoom extends DurableObject<Env> {
     super(ctx, env);
   }
 
-  private async loadRoom(roomCode?: string): Promise<InternalRoom | null> {
+  private async loadRoom(): Promise<InternalRoom | null> {
     if (!this.room) {
       const stored = await this.ctx.storage.get<InternalRoom>(ROOM_STORAGE_KEY);
       if (stored) {
         this.room = stored;
-      } else if (roomCode) {
-        this.room = createEmptyRoom(roomCode, Date.now());
       }
-    }
-    if (this.room && roomCode && !this.room.roomCode) {
-      this.room.roomCode = roomCode.toUpperCase().slice(0, 4);
     }
     return this.room;
   }
 
-  private async persistAndSchedule(): Promise<void> {
+  private async persistAndSchedule(now: number = Date.now()): Promise<void> {
     if (!this.room) return;
     await this.ctx.storage.put(ROOM_STORAGE_KEY, this.room);
-    const alarmAt = nextAlarmAt(this.room);
+    const alarmAt = nextAlarmAt(this.room, now);
     if (alarmAt !== null) {
       await this.ctx.storage.setAlarm(alarmAt);
     } else {
@@ -99,16 +95,24 @@ export class PlantRoom extends DurableObject<Env> {
       if (existing && existing.players.length > 0) {
         return Response.json({ created: false, exists: true }, { status: 409 });
       }
-      this.room = createEmptyRoom(roomCode || 'PLNT', Date.now());
-      await this.persistAndSchedule();
+      const now = Date.now();
+      this.room = createEmptyRoom(roomCode || 'PLNT', now);
+      await this.persistAndSchedule(now);
       this.logEvent('room_initialized');
       return Response.json({ created: true, roomCode: this.room.roomCode });
     }
 
     if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
-      await this.loadRoom(roomCode || 'PLNT');
+      const existing = await this.loadRoom();
+      if (!existing) {
+        return new Response('Room not found', { status: 404 });
+      }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
+      server.serializeAttachment({
+        playerId: '',
+        roomCode: existing.roomCode
+      } satisfies SocketAttachment);
       this.ctx.acceptWebSocket(server);
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -144,21 +148,31 @@ export class PlantRoom extends DurableObject<Env> {
       return;
     }
 
-    const room = await this.loadRoom('PLNT');
-    if (!room) return;
+    const room = await this.loadRoom();
+    if (!room) {
+      this.send(ws, { type: 'error', message: 'Room not found.' });
+      return;
+    }
 
     const now = Date.now();
-    // Advance any elapsed timers first
-    tickRoom(room, now);
+    // Advance any elapsed timers first; capture whether state changed so failed messages never drop transitions
+    const ticked = tickRoom(room, now);
 
     if (parsed.type === 'join') {
       const res = joinRoom(room, parsed.playerId, parsed.name, parsed.avatarId, now);
       if (!res.ok) {
+        if (ticked) {
+          await this.persistAndSchedule(now);
+          this.broadcastState();
+        }
         this.send(ws, { type: 'error', message: res.error });
         return;
       }
-      ws.serializeAttachment({ playerId: parsed.playerId.trim().slice(0, 48) } satisfies SocketAttachment);
-      await this.persistAndSchedule();
+      ws.serializeAttachment({
+        playerId: parsed.playerId.trim().slice(0, 48),
+        roomCode: room.roomCode
+      } satisfies SocketAttachment);
+      await this.persistAndSchedule(now);
       this.logEvent('player_joined', { playerId: parsed.playerId });
       this.broadcastState();
       return;
@@ -167,6 +181,10 @@ export class PlantRoom extends DurableObject<Env> {
     const att = ws.deserializeAttachment() as SocketAttachment | null;
     const playerId = att?.playerId;
     if (!playerId) {
+      if (ticked) {
+        await this.persistAndSchedule(now);
+        this.broadcastState();
+      }
       this.send(ws, { type: 'error', message: 'Join the room first.' });
       return;
     }
@@ -200,11 +218,15 @@ export class PlantRoom extends DurableObject<Env> {
     }
 
     if (!result.ok) {
+      if (ticked) {
+        await this.persistAndSchedule(now);
+        this.broadcastState();
+      }
       this.send(ws, { type: 'error', message: result.error });
       return;
     }
 
-    await this.persistAndSchedule();
+    await this.persistAndSchedule(now);
     this.broadcastState();
   }
 
@@ -230,8 +252,9 @@ export class PlantRoom extends DurableObject<Env> {
     });
 
     if (!stillOpen) {
-      markDisconnected(room, att.playerId, Date.now());
-      await this.persistAndSchedule();
+      const now = Date.now();
+      markDisconnected(room, att.playerId, now);
+      await this.persistAndSchedule(now);
       this.logEvent('player_disconnected', { playerId: att.playerId });
       this.broadcastState();
     }
@@ -242,7 +265,7 @@ export class PlantRoom extends DurableObject<Env> {
     if (!room) return;
     const now = Date.now();
     const mutated = tickRoom(room, now);
-    await this.persistAndSchedule();
+    await this.persistAndSchedule(now);
     if (mutated) {
       this.logEvent('alarm_transition');
       this.broadcastState();

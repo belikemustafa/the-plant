@@ -302,7 +302,7 @@ describe('game engine — 12s disconnect grace, below-3 pause & late-join specta
     expect(room.phase).toBe('compose');
     expect(tickRoom(room, now + 5000, deterministicRng)).toBe(false);
     expect(room.phase).toBe('compose');
-    expect(nextAlarmAt(room)).toBe(now + 13_000);
+    expect(nextAlarmAt(room, now + 5000)).toBe(now + 13_000);
 
     // At t+13.1s (grace expired), tickRoom advances cleanly to vote with fallback
     expect(tickRoom(room, now + 13_100, deterministicRng)).toBe(true);
@@ -360,5 +360,117 @@ describe('game engine — 12s disconnect grace, below-3 pause & late-join specta
     handleHostControl(room, 'p1', 'play_again', now + 3000, deterministicRng);
     expect(room.phase).toBe('lobby');
     expect(room.players.find((p) => p.id === 'p5')!.spectator).toBe(false);
+  });
+});
+
+describe('game engine — code review regression suite', () => {
+  it('Critical #1: assigns opaque shuffled option IDs in vote snapshots (never opt-truth/opt-plant/opt-sp/opt-fb)', () => {
+    const now = 100_000;
+    const room = make4PlayerRoom(now);
+    updateSettings(room, 'p1', { enableGk: true, enableSpotlight: false, gkRoundSetting: 3 });
+    startMatch(room, 'p1', now, deterministicRng);
+
+    const plantId = room.currentRound!.plantPlayerId!;
+    submitCompose(room, plantId, 'Opaque test fake', now + 100, deterministicRng);
+    for (const p of room.players) {
+      if (p.id !== plantId) submitCompose(room, p.id, 'decoy', now + 100, deterministicRng);
+    }
+    expect(room.phase).toBe('vote');
+
+    const snap = buildSnapshotForPlayer(room, room.players.find((p) => p.id !== plantId)!.id, now + 200);
+    const ids = snap.vote!.options.map((o) => o.id);
+    expect(ids).toEqual(['opt-1', 'opt-2', 'opt-3', 'opt-4']);
+    const wire = JSON.stringify(snap);
+    expect(wire).not.toContain('opt-truth');
+    expect(wire).not.toContain('opt-plant');
+    expect(wire).not.toContain('opt-d1');
+  });
+
+  it('Critical #2: does not increment stats.plantTurns until reveal (zero wire diff leak)', () => {
+    const now = 110_000;
+    const room = make4PlayerRoom(now);
+    updateSettings(room, 'p1', { enableGk: true, enableSpotlight: false, gkRoundSetting: 3 });
+    startMatch(room, 'p1', now, deterministicRng);
+
+    const plantId = room.currentRound!.plantPlayerId!;
+    const nonPlantId = room.players.find((p) => p.id !== plantId)!.id;
+
+    // During compose: all players still show plantTurns === 0
+    const composeSnap = buildSnapshotForPlayer(room, nonPlantId, now);
+    expect(composeSnap.players.every((p) => p.stats.plantTurns === 0)).toBe(true);
+
+    submitCompose(room, plantId, 'Sneaky option', now + 100, deterministicRng);
+    for (const p of room.players) {
+      if (p.id !== plantId) submitCompose(room, p.id, 'hunch', now + 100, deterministicRng);
+    }
+
+    // During vote: still plantTurns === 0
+    const voteSnap = buildSnapshotForPlayer(room, nonPlantId, now + 200);
+    expect(voteSnap.players.every((p) => p.stats.plantTurns === 0)).toBe(true);
+
+    // After reveal: Plant's plantTurns increments to 1
+    const optId = room.currentRound!.options[0].id;
+    for (const p of room.players) {
+      if (p.id !== plantId) submitVote(room, p.id, optId, now + 300);
+    }
+    expect(room.phase).toBe('reveal');
+    const revealSnap = buildSnapshotForPlayer(room, nonPlantId, now + 400);
+    expect(revealSnap.players.find((p) => p.id === plantId)!.stats.plantTurns).toBe(1);
+  });
+
+  it('Critical #3: nextAlarmAt ignores already-expired 12s grace windows to prevent infinite DO alarm loops', () => {
+    const now = 120_000;
+    const room = make4PlayerRoom(now);
+    updateSettings(room, 'p1', { enableGk: true, enableSpotlight: false, gkRoundSetting: 3 });
+    startMatch(room, 'p1', now, deterministicRng);
+
+    const plantId = room.currentRound!.plantPlayerId!;
+    const offlineId = room.players.find((p) => p.id !== plantId)!.id;
+    markDisconnected(room, offlineId, now + 1000);
+
+    // At t+15s, offlineId's 12s grace window (now+13000) is ALREADY in the past, while phaseEndsAt is now+35000
+    const alarm = nextAlarmAt(room, now + 15_000);
+    expect(alarm).toBe(room.currentRound!.phaseEndsAt);
+    expect(alarm!).toBeGreaterThan(now + 15_000);
+  });
+
+  it('Important #5: failed startMatch does not strand temporarily offline lobby player as spectator', () => {
+    const now = 130_000;
+    const room = createEmptyRoom('TEST', now);
+    joinRoom(room, 'p1', 'Maya', 'trench', now);
+    joinRoom(room, 'p2', 'Sam', 'fedora', now);
+    joinRoom(room, 'p3', 'Zoe', 'shades', now);
+
+    // p3 briefly disconnects, host clicks start -> fails (<3 connected)
+    markDisconnected(room, 'p3', now + 500);
+    expect(startMatch(room, 'p1', now + 600, deterministicRng).ok).toBe(false);
+    expect(room.players.find((p) => p.id === 'p3')!.spectator).toBe(false);
+
+    // p3 reconnects in lobby -> must remain active so match can start
+    joinRoom(room, 'p3', 'Zoe', 'shades', now + 1000);
+    expect(room.players.find((p) => p.id === 'p3')!.spectator).toBe(false);
+    expect(buildSnapshotForPlayer(room, 'p1', now + 1000).canStart).toBe(true);
+    expect(startMatch(room, 'p1', now + 1100, deterministicRng).ok).toBe(true);
+  });
+
+  it('Important #7: Spotlight reveal distinguishes system fallback winner from 0 votes cast', () => {
+    const now = 140_000;
+    const room = make4PlayerRoom(now);
+    updateSettings(room, 'p1', { enableGk: false, enableSpotlight: true });
+    startMatch(room, 'p1', now, deterministicRng);
+
+    // Nobody submits -> compose times out -> 2 fallback options (authorId: null) injected
+    tickRoom(room, now + 41_000, deterministicRng);
+    expect(room.phase).toBe('vote');
+    const fbOpt = room.currentRound!.options[0];
+    expect(fbOpt.authorId).toBeNull();
+
+    for (const p of room.players) {
+      submitVote(room, p.id, fbOpt.id, now + 42_000);
+    }
+    expect(room.phase).toBe('reveal');
+    const summary = room.currentRound!.revealSummary!;
+    expect(summary.headline).toContain('HOUSE');
+    expect(summary.subheadline).toContain('0 PTS');
   });
 });

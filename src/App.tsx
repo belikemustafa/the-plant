@@ -127,8 +127,21 @@ export function App() {
     }
   };
 
-  const handleJoinRoom = (roomCode: string, name: string, avatarId: SpyAvatarId) => {
-    connectToRoom(roomCode, name, avatarId);
+  const handleJoinRoom = async (roomCode: string, name: string, avatarId: SpyAvatarId) => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`);
+      if (!res.ok) {
+        setBusy(false);
+        playFoley('alert');
+        showToast(`Room ${roomCode} not found — check the 4-letter code.`);
+        return;
+      }
+      connectToRoom(roomCode, name, avatarId);
+    } catch {
+      setBusy(false);
+      showToast('Network issue while checking room.');
+    }
   };
 
   const handleLeaveRoom = () => {

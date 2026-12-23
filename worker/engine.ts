@@ -138,6 +138,9 @@ export function joinRoom(
     existing.avatarId = avatarId;
     existing.connected = true;
     existing.disconnectedAt = null;
+    if (room.phase === 'lobby') {
+      existing.spectator = false;
+    }
     ensureHost(room);
     // Resume automatically if room was paused under min players and we're back to >= 3
     if (room.underMinPause && connectedActivePlayers(room).length >= MIN_PLAYERS) {
@@ -323,7 +326,6 @@ function startNextScheduledRound(room: InternalRoom, now: number, rng: () => num
     if (nextItem.mode === 'gk') {
       const plant = pickPlantPlayer(room, now, rng);
       if (!plant) break;
-      plant.stats.plantTurns += 1;
       const q = pickNextGkQuestion(room, rng);
       room.phase = 'compose';
       room.currentRound = {
@@ -398,6 +400,12 @@ export function startMatch(
   if (!host?.isHost) return { ok: false, error: 'Only the host can start the case.' };
   if (room.phase !== 'lobby') return { ok: false, error: 'Case is already underway.' };
 
+  // Validate minimum connected players BEFORE mutating any player state
+  const connectedCount = room.players.filter((p) => p.connected).length;
+  if (connectedCount < MIN_PLAYERS) {
+    return { ok: false, error: `Need at least ${MIN_PLAYERS} agents to start.` };
+  }
+
   // Promote any connected players in lobby to active and reset match state
   for (const p of room.players) {
     p.spectator = !p.connected;
@@ -409,10 +417,6 @@ export function startMatch(
       spotlightVotesWon: 0,
       truthsSpotted: 0
     };
-  }
-
-  if (connectedActivePlayers(room).length < MIN_PLAYERS) {
-    return { ok: false, error: `Need at least ${MIN_PLAYERS} agents to start.` };
   }
 
   room.completedRounds = 0;
@@ -439,17 +443,15 @@ function transitionComposeToVote(room: InternalRoom, now: number, rng: () => num
       : (round.fallbackDecoy ?? 'Classified rumor withheld');
 
     const rawOptions: Array<{
-      id: string;
       rawText: string;
       kind: InternalOption['kind'];
       authorId: string | null;
       autoPlanted?: boolean;
     }> = [
-      { id: 'opt-truth', rawText: round.correctAnswerRaw!, kind: 'truth', authorId: null },
-      { id: 'opt-d1', rawText: round.builtInDecoys![0], kind: 'decoy', authorId: null },
-      { id: 'opt-d2', rawText: round.builtInDecoys![1], kind: 'decoy', authorId: null },
+      { rawText: round.correctAnswerRaw!, kind: 'truth', authorId: null },
+      { rawText: round.builtInDecoys![0], kind: 'decoy', authorId: null },
+      { rawText: round.builtInDecoys![1], kind: 'decoy', authorId: null },
       {
-        id: 'opt-plant',
         rawText: plantRaw,
         kind: 'plant',
         authorId: round.plantPlayerId ?? null,
@@ -459,14 +461,14 @@ function transitionComposeToVote(room: InternalRoom, now: number, rng: () => num
 
     const shuffled = shuffle(rawOptions, rng);
     const disguised = disguiseRoundOptions(
-      shuffled.map((o) => ({ id: o.id, rawText: o.rawText })),
+      shuffled.map((o, idx) => ({ id: `opt-${idx + 1}`, rawText: o.rawText })),
       round.disguiseStyle,
       round.seed,
       preserveNames
     );
 
     round.options = shuffled.map((o, idx) => ({
-      id: o.id,
+      id: `opt-${idx + 1}`,
       labelNumber: String(idx + 1).padStart(2, '0'),
       rawText: o.rawText,
       disguisedText: disguised[idx].disguisedText,
@@ -477,10 +479,9 @@ function transitionComposeToVote(room: InternalRoom, now: number, rng: () => num
     }));
   } else {
     // Spotlight mode
-    const rawEntries: Array<{ id: string; rawText: string; authorId: string | null }> = Object.entries(
+    const rawEntries: Array<{ rawText: string; authorId: string | null }> = Object.entries(
       round.spotlightSubmissions
-    ).map(([authorId, rawText], idx) => ({
-      id: `opt-sp-${idx + 1}`,
+    ).map(([authorId, rawText]) => ({
       rawText,
       authorId
     }));
@@ -492,7 +493,6 @@ function transitionComposeToVote(room: InternalRoom, now: number, rng: () => num
       const fb = fallbackPool.shift()!;
       if (!usedFallbackNorm.has(normalizeForComparison(fb))) {
         rawEntries.push({
-          id: `opt-fb-${rawEntries.length + 1}`,
           rawText: fb,
           authorId: null
         });
@@ -501,14 +501,14 @@ function transitionComposeToVote(room: InternalRoom, now: number, rng: () => num
 
     const shuffled = shuffle(rawEntries, rng);
     const disguised = disguiseRoundOptions(
-      shuffled.map((o) => ({ id: o.id, rawText: o.rawText })),
+      shuffled.map((o, idx) => ({ id: `opt-${idx + 1}`, rawText: o.rawText })),
       round.disguiseStyle,
       round.seed,
       preserveNames
     );
 
     round.options = shuffled.map((o, idx) => ({
-      id: o.id,
+      id: `opt-${idx + 1}`,
       labelNumber: String(idx + 1).padStart(2, '0'),
       rawText: o.rawText,
       disguisedText: disguised[idx].disguisedText,
@@ -553,6 +553,11 @@ function transitionVoteToReveal(room: InternalRoom): void {
     const fooledVoters = votersByOption[plantOpt.id] ?? [];
     const truthVoters = votersByOption[truthOpt.id] ?? [];
     const plantPlayer = room.players.find((p) => p.id === round.plantPlayerId);
+
+    // Increment plantTurns ONLY on reveal so compose/vote snapshots never leak Plant identity
+    if (plantPlayer) {
+      plantPlayer.stats.plantTurns += 1;
+    }
 
     const plantEarned = plantOpt.autoPlanted ? 0 : fooledVoters.length * 100;
     if (plantPlayer && plantEarned > 0) {
@@ -639,16 +644,20 @@ function transitionVoteToReveal(room: InternalRoom): void {
       .map((n) => n.toUpperCase());
 
     const headline =
-      winnerNames.length === 0
+      topVotes === 0
         ? 'NO VOTES LOCKED IN'
-        : winnerNames.length === 1
-          ? `${winnerNames[0]} STOLE THE CASE!`
-          : `TIE: ${winnerNames.join(' & ')}!`;
+        : winnerNames.length === 0
+          ? 'THE HOUSE STOLE THE CASE!'
+          : winnerNames.length === 1
+            ? `${winnerNames[0]} STOLE THE CASE!`
+            : `TIE: ${winnerNames.join(' & ')}!`;
 
     const subheadline =
-      topVotes > 0
-        ? `MOST VOTED (${topVotes} VOTE${topVotes === 1 ? '' : 'S'}) · +${topVotes * 100} PTS`
-        : '0 PTS AWARDED THIS ROUND';
+      topVotes === 0
+        ? '0 PTS AWARDED THIS ROUND'
+        : winnerNames.length === 0
+          ? `FALLBACK WON (${topVotes} VOTE${topVotes === 1 ? '' : 'S'}) · 0 PTS AWARDED`
+          : `MOST VOTED (${topVotes} VOTE${topVotes === 1 ? '' : 'S'}) · +${topVotes * 100} PTS`;
 
     summary = {
       mode: 'spotlight',
@@ -963,7 +972,7 @@ export function tickRoom(
   return mutated;
 }
 
-export function nextAlarmAt(room: InternalRoom): number | null {
+export function nextAlarmAt(room: InternalRoom, now: number = Date.now()): number | null {
   if (room.phase !== 'compose' && room.phase !== 'vote') return null;
   if (room.underMinPause || !room.currentRound) return null;
 
@@ -971,12 +980,12 @@ export function nextAlarmAt(room: InternalRoom): number | null {
   for (const p of activePlayers(room)) {
     if (!p.connected && p.disconnectedAt !== null) {
       const graceEnd = p.disconnectedAt + GRACE_WINDOW_MS;
-      if (graceEnd < earliest) {
+      if (graceEnd > now && graceEnd < earliest) {
         earliest = graceEnd;
       }
     }
   }
-  return earliest;
+  return Math.max(now, earliest);
 }
 
 function buildPodiumAwards(room: InternalRoom): PodiumAward[] {
