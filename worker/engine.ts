@@ -52,6 +52,14 @@ function shuffle<T>(arr: readonly T[], rng: () => number): T[] {
   return copy;
 }
 
+const ROOM_CODE_PATTERN = /^[A-Z0-9]{4}$/;
+
+export function parseValidRoomCode(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const code = raw.trim().toUpperCase();
+  return ROOM_CODE_PATTERN.test(code) ? code : null;
+}
+
 export function generateRoomCode(rng: () => number = secureUnitRandom): string {
   let code = '';
   for (let i = 0; i < 4; i++) {
